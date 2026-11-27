@@ -2,9 +2,8 @@
  * Run setup() with ADMIN_EMAIL and ADMIN_INITIAL_PASSWORD before first deployment.
  * TeamPulse — owner-approved public web app; app sessions protect business records.
  * Set SPREADSHEET_ID and ADMIN_EMAIL in Project Settings > Script Properties. */
-const TEAMPULSE_SPREADSHEET_ID = '1zsY6TWHvstFcN39kAGQziLwJG-jztdGwllS3SU-RxLs';
 const SCHEMA = {
- passwordResets:['id','employeeId','tokenHash','expires','usedAt','createdAt','credentialHash','emailHash'],
+ passwordResets:['id','employeeId','tokenHash','expires','usedAt','createdAt','credentialHash','emailHash','otpHash','attempts','verifiedAt','resetAuthHash','resetAuthExpires','resetAuthUsedAt'],
  notificationEvents:['id','collection','recordId','record','recipients','created','delivered'],
  notifications:['id','eventId','recipientId','collection','recordId','message','created','readAt','dismissedAt','deliveredAt'],
  dailyReports:['id','employeeId','date','projectId','projectName','todayWork','doneToday','outputLinks','issues','pendingWork','status','remarks','created','updated','revision'],
@@ -26,9 +25,11 @@ const SCHEMA = {
 };
 let requestBook_=null;
 let requestRows_=null,notificationActor_=null;
+const SESSION_IDLE_TIMEOUT_MS=15*60*1000;
+const SESSION_MAX_AGE_MS=8*60*60*1000;
 function invalidateRows_(k){if(requestRows_)delete requestRows_[k];}
 function rows_(k){if(!requestRows_)return rowsUncached_(k);if(!Object.prototype.hasOwnProperty.call(requestRows_,k))requestRows_[k]=rowsUncached_(k);return requestRows_[k].map(row=>({...row}));}
-function spreadsheet_(){if(requestBook_)return requestBook_;const id=PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID')||TEAMPULSE_SPREADSHEET_ID;return requestBook_=SpreadsheetApp.openById(id)}
+function spreadsheet_(){if(requestBook_)return requestBook_;const id=PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID');require_(typeof id==='string'&&id.trim(),'Set SPREADSHEET_ID in Script Properties before accessing TeamPulse data.');return requestBook_=SpreadsheetApp.openById(id.trim())}
 function setup(){
  const lock=LockService.getScriptLock();lock.waitLock(15000);
  try{
@@ -67,9 +68,15 @@ function updateRaw_(k,r){invalidateRows_(k);if(k==='tasks')return writeTaskRow_(
 function require_(condition,message){if(!condition)throw Error(message||'Permission denied.')}
 function currentUser_(token){
  if(typeof token!=='string'||token.length<40||token.length>200)throw authError_();
- const session=rows_('sessions').find(x=>x.tokenHash===digest_(token)&&!x.revoked&&Date.parse(x.expires)>Date.now());
+ const now=Date.now();const session=rows_('sessions').find(x=>x.tokenHash===digest_(token)&&!x.revoked&&Date.parse(x.expires)>now&&Number.isFinite(Date.parse(x.created))&&Date.parse(x.created)+SESSION_MAX_AGE_MS>now);
  if(!session)throw authError_();
  const u=rows_('employees').find(e=>e.id===session.employeeId&&e.status==='Active');if(!u)throw authError_();return u;
+}
+function touchSession_(token){
+ if(typeof token!=='string'||token.length<40||token.length>200)throw authError_();
+ const now=Date.now(),session=rows_('sessions').find(x=>x.tokenHash===digest_(token)&&!x.revoked&&Date.parse(x.expires)>now&&Number.isFinite(Date.parse(x.created))&&Date.parse(x.created)+SESSION_MAX_AGE_MS>now);
+ if(!session)throw authError_();
+ session.expires=new Date(Math.min(now+SESSION_IDLE_TIMEOUT_MS,Date.parse(session.created)+SESSION_MAX_AGE_MS)).toISOString();update_('sessions',session);
 }
 
 // Public team summary: never exposes sessions, contact details, locations or raw punches.
@@ -86,15 +93,33 @@ function teamDepartmentKey_(value){const aliases={"ai ml developer":"ai ml devel
 function directoryPeople_(employees,u){if(['Admin','HR'].includes(u.role))return employees;const department=teamDepartmentKey_(u.department);return employees.filter(e=>String(e.id)===String(u.id)||department&&teamDepartmentKey_(e.department)===department);}
 function employeeDirectory_(employees){return employees.filter(e=>e.status!=='Deleted').map(e=>({id:e.id,name:e.name,photo:e.photo||'',role:e.role,department:e.department,designation:e.designation,status:e.status}));}
 function state_(u){requestRows_={};const db={};Object.keys(SCHEMA).filter(k=>!['audit','credentials','sessions','accessEvents','messages','settings','dailyReports','reportHistory','reportComments','notificationEvents','notifications','passwordResets'].includes(k)).forEach(k=>db[k]=rows_(k));const directoryPeople=directoryPeople_(db.employees,u);db.employeeDirectory=employeeDirectory_(directoryPeople);db.workReportReminder=workReportReminder_(u);db.leavePolicy=leavePolicy_();db.leaveRequestMembers=['Team Leader','Admin'].includes(u.role)?groupLeaveMembers_(u).map(e=>({id:e.id,name:e.name})):[];db.teamPresence=teamPresence_(directoryPeople,db.attendance);const creators=new Map(rows_('audit').filter(event=>event.action==='create').map(event=>[event.target,event.actor]));db.announcements=db.announcements.map(announcement=>{const creatorId=creators.get(announcement.id);const creator=db.employees.find(employee=>employee.id===creatorId);return {...announcement,createdBy:creatorId||'',createdByName:creator?creator.name:''};});const admin=['Admin','HR'].includes(u.role);db.taskAssignees=admin||u.role==='Team Leader'?db.employees.filter(employee=>employee.status==='Active').map(employee=>({id:employee.id,name:employee.name})):[];if(!admin){if(u.role==='Team Leader'){db.projects=db.projects.filter(p=>p.owner===u.id);db.tasks=db.tasks.filter(t=>db.projects.some(p=>p.id===t.projectId)||!t.projectId&&(t.managerId===u.id||t.assignee===u.id));const people=new Set([u.id,...db.tasks.map(t=>t.assignee)]);db.employees=db.employees.filter(e=>people.has(e.id));db.attendance=db.attendance.filter(a=>people.has(a.employeeId));db.worklogs=db.worklogs.filter(w=>people.has(w.employeeId))}else{db.tasks=db.tasks.filter(t=>t.assignee===u.id);db.projects=db.projects.filter(p=>db.tasks.some(t=>t.projectId===p.id));db.employees=db.employees.filter(e=>e.id===u.id);db.attendance=db.attendance.filter(a=>a.employeeId===u.id);db.worklogs=db.worklogs.filter(w=>w.employeeId===u.id)}db.leaves=db.leaves.filter(l=>l.employeeId===u.id||l.approverId===u.id||l.submittedBy===u.id)}return db}
+function reportLeaveStatus_(status){const value=String(status||'').trim();return ['Approved','Pending','Rejected'].find(known=>known.toLowerCase()===value.toLowerCase())||value;}
+function leaveReport_(u){
+ const employees=rows_('employees'),policy=leavePolicy_();let permitted;
+ if(['Admin','HR'].includes(u.role))permitted=new Set(employees.map(employee=>String(employee.id)));
+ else if(u.role==='Team Leader'){
+  const projects=rows_('projects').filter(project=>project.owner===u.id);
+  const tasks=rows_('tasks').filter(task=>projects.some(project=>project.id===task.projectId)||!task.projectId&&(task.managerId===u.id||task.assignee===u.id));
+  permitted=new Set([u.id,...tasks.map(task=>task.assignee)].filter(Boolean).map(String));
+ }else if(u.role==='Employee')permitted=new Set([String(u.id)]);
+ else throw Error('You are not allowed to view leave reports.');
+ const byId=new Map(employees.map(employee=>[String(employee.id),employee]));
+ const records=rows_('leaves').filter(leave=>permitted.has(String(leave.employeeId))).map(leave=>({...leave,status:reportLeaveStatus_(leave.status),employeeName:byId.get(String(leave.employeeId))?.name||'Unknown employee'}));
+ const reportEmployees=employees.filter(employee=>employee.status!=='Deleted'&&permitted.has(String(employee.id))).map(employee=>({id:String(employee.id),name:employee.name||'Unknown employee'}));
+ return {records,employees:reportEmployees,leavePolicy:policy};
+}
 function validate_(k,r,u,excludeId){const required={employees:['name','email','role','department','designation'],projects:['name','department','owner','due','status','description'],tasks:['title','description','assignee','priority','status'],worklogs:['date','summary','hours'],leaves:['type','start','end','reason'],announcements:['title','message']};if(k==='tasks'){r.projectId=r.projectId||'';r.due=r.due||'';r.status=r.status==='Done'?'Completed':r.status||'To do';r.attachments=r.attachments||'[]';}required[k].forEach(f=>require_(String(r[f]??'').trim(),'Missing '+f));Object.entries(r).forEach(([key,value])=>require_(typeof value==='string'&&value.length<=(k==='tasks'&&key==='attachments'?22000:k==='tasks'&&key==='description'?4000:1000),'Invalid field value.'));['date','due','start','end','joiningDate'].filter(f=>r[f]).forEach(f=>require_(/^\d{4}-\d{2}-\d{2}$/.test(r[f])&&!isNaN(Date.parse(r[f]))&&new Date(r[f]).toISOString().slice(0,10)===r[f],'Invalid date.'));if(k==='employees'){require_(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.email),'Invalid email.');r.email=r.email.toLowerCase();require_(['Admin','HR','Team Leader','Employee'].includes(r.role),'Invalid role.');require_(!rows_('employees').some(e=>e.email.toLowerCase()===r.email),'Email already exists.');require_(u.role==='Admin'||!['Admin','HR'].includes(r.role),'Only Admin can create privileged accounts.');r.status='Active'}if(k==='projects'){require_(rows_('employees').some(e=>e.id===r.owner&&['Admin','Team Leader'].includes(e.role)),'Invalid project owner.');require_(['Planning','In progress','Completed'].includes(r.status),'Invalid project status.');require_(u.role!=='Team Leader'||r.owner===u.id,'You can only create your own projects.')}if(k==='tasks'){if(r.projectId){const project=rows_('projects').find(project=>project.id===r.projectId);require_(project,'Project not found.');require_(['Admin','HR'].includes(u.role)||project.owner===u.id,'You can only use your own projects.');}require_(rows_('employees').some(employee=>employee.id===r.assignee&&employee.status==='Active'),'Invalid assignee.');require_(['Low','Medium','High','Urgent'].includes(r.priority)&&['To do','In progress','Blocked','In review','Completed'].includes(r.status),'Invalid task values.');r.attachments=validateTaskLinks_(r.attachments);}if(k==='worklogs'){require_(Number(r.hours)>0&&Number(r.hours)<=24,'Hours must be between 0 and 24.');require_(r.date<=Utilities.formatDate(new Date(),'Asia/Kolkata','yyyy-MM-dd'),'Work logs cannot be in the future.');r.employeeId=u.id}if(k==='leaves')validateLeave_(r,u,excludeId);}
 function api(req){requestBook_=null;requestRows_={};notificationActor_=null;const lock=LockService.getScriptLock();try{require_(req&&typeof req.action==='string','Invalid request.');if(!['bootstrap','accessHistory','attendanceSnapshot'].includes(req.action))lock.waitLock(30000);const p=req.payload||{};
  if(req.action==='checkAccount'){limitAuth_('checkAccount');email_(p.email);return {ok:true,data:{continue:true}};}
  if(req.action==='requestPasswordReset')return {ok:true,data:requestPasswordReset_(p)};
+ if(req.action==='verifyPasswordReset')return {ok:true,data:verifyPasswordReset_(p)};
  if(req.action==='resetPassword')return {ok:true,data:resetPassword_(p)};
  if(['register','login'].includes(req.action))return {ok:true,data:authentication_(req.action,p)};
+ if(req.action==='sessionActivity'){touchSession_(req.token);return {ok:true,data:{}};}
  const u=currentUser_(req.token);notificationActor_=u.id;
  if(['notificationSnapshot','notificationRead','notificationDismiss','notificationOpen'].includes(req.action))return {ok:true,data:notificationsAction_(u,req.action,p)};
  if(['reportSnapshot','saveDailyReport','commentDailyReport','dailyReportHistory','rebuildReportSheet'].includes(req.action))return {ok:true,data:dailyReportsAction_(u,req.action,p)};
+ if(req.action==='leaveReport')return {ok:true,data:leaveReport_(u)};
  if(req.action==='logout'){rows_('sessions').filter(x=>x.tokenHash===digest_(req.token)).forEach(x=>{x.revoked=new Date().toISOString();update_('sessions',x);});audit_(u.id,'logout',u.id);return {ok:true,data:{}};}
  if(req.action==='setInitialPassword'){setInitialPassword_(u,p);return {ok:true,data:{}};}
  if(['messageSnapshot','sendMessage'].includes(req.action))return {ok:true,data:messagesAction_(u,req.action,p)};

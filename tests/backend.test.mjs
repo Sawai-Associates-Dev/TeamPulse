@@ -16,6 +16,19 @@ test('employee cannot create accounts',()=>assert.equal(backend('e@company.test'
 test('HR cannot elevate a new account to Admin',()=>assert.equal(backend('h@company.test').call('create',{collection:'employees',record:{name:'New',email:'new@company.test',role:'Admin',department:'IT',designation:'Dev'}}).ok,false));
 test('attendance checks duplicates and requires open record',()=>{const b=backend('e@company.test');assert.equal(b.call('attendance',{kind:'out'}).ok,false);assert.equal(b.call('attendance',{kind:'in'}).ok,true);assert.equal(b.call('attendance',{kind:'in'}).ok,false);assert.equal(b.call('attendance',{kind:'out'}).ok,true);assert.equal(b.call('attendance',{kind:'out'}).ok,false)});
 test('leave review requires HR/Admin and pending status',()=>{assert.equal(backend('l@company.test').call('leaveDecision',{id:'lv',status:'Approved'}).ok,false);const b=backend();assert.equal(b.call('leaveDecision',{id:'lv',status:'Approved'}).ok,true);assert.equal(b.call('leaveDecision',{id:'lv',status:'Rejected'}).ok,false)});
+test('Leave Report restores role-scoped records and employee directory',()=>{
+ const addLeave=(b,id,employeeId,status)=>b.sheets.leaves.push(b.sheets.leaves[0].map((key,index)=>({id,employeeId,type:'Casual',start:'2026-10-20',end:'2026-10-21',status,created:'2026-10-01T00:00:00Z'}[key]??'')));
+ for(const email of ['admin@company.test','h@company.test','l@company.test','e@company.test']){
+  const b=backend(email);addLeave(b,'lv-x','x','Pending');addLeave(b,'lv-l','l','approved');
+   const result=b.call('leaveReport');assert.equal(result.ok,true);
+   const records=result.data.records;
+   const expected=email==='admin@company.test'||email==='h@company.test'?['e','l','x']:email==='l@company.test'?['e','l']:['e'];
+   assert.deepEqual([...new Set(records.map(record=>record.employeeId))].sort(),expected);
+  assert.ok(result.data.employees.every(person=>person.id&&person.name));
+   if(records.some(record=>record.id==='lv-l'))assert.equal(records.find(record=>record.id==='lv-l').status,'Approved');
+ }
+ const unauthorized=backend('e@company.test');unauthorized.sheets.employees.find(row=>row[0]==='e')[3]='Contractor';assert.match(unauthorized.call('leaveReport').error,/not allowed/);
+});
 test('invalid or overlapping leave is rejected',()=>{const b=backend('e@company.test');const record={type:'Casual',start:'2026-10-21',end:'2026-10-20',reason:'Test'};assert.equal(b.call('create',{collection:'leaves',record}).ok,false);record.end='2026-10-22';assert.equal(b.call('create',{collection:'leaves',record}).ok,false)});
 test('formula-like text is escaped on write',()=>{const b=backend();assert.equal(b.call('create',{collection:'announcements',record:{title:'=IMPORTXML("bad")',message:'Hello'}}).ok,true);assert.equal(b.sheets.announcements[1][1][0],"'")});
 
@@ -31,6 +44,27 @@ test('incorrect password and duplicate registration are rejected',()=>{const b=b
 test('five wrong password attempts lock the account',()=>{const b=backend('');for(let i=0;i<5;i++)assert.equal(b.call('login',{email:'e@company.test',password:'incorrect password!'}).ok,false);const r=b.call('login',{email:'e@company.test',password});assert.equal(r.ok,false);assert.match(r.error,/15 minutes/)});
 test('logout revokes session immediately',()=>{const b=backend('e@company.test');assert.equal(b.call('logout').ok,true);const r=b.call('bootstrap');assert.equal(r.ok,false);assert.equal(r.code,'UNAUTHENTICATED')});
 test('expired and forged sessions cannot read data',()=>{const b=backend();b.sheets.sessions[1][3]='2000-01-01T00:00:00Z';assert.equal(b.call('bootstrap').ok,false);assert.equal(b.call('bootstrap',{},'forged-token-'.repeat(6)).ok,false)});
+test('sessionActivity extends active sessions only to the idle or absolute expiry boundary',()=>{
+ const b=backend(),headers=b.sheets.sessions[0],session=b.sheets.sessions[1],created=Date.parse('2026-10-14T06:30:00Z');
+ session[headers.indexOf('created')]=new Date(created).toISOString();
+ session[headers.indexOf('expires')]=new Date(created+15*60*1000).toISOString();
+ for(let offset=14*60*1000;offset<7*60*60*1000+59*60*1000;offset+=14*60*1000){
+  vm.runInContext(`Date.now=()=>${created+offset}`,b.ctx);assert.equal(b.call('sessionActivity').ok,true);
+ }
+ vm.runInContext(`Date.now=()=>${created+7*60*60*1000+59*60*1000}`,b.ctx);
+ assert.equal(b.call('sessionActivity').ok,true);
+ assert.equal(Date.parse(session[headers.indexOf('expires')]),created+8*60*60*1000);
+ vm.runInContext(`Date.now=()=>${created+8*60*60*1000}`,b.ctx);
+ assert.equal(b.call('sessionActivity').code,'UNAUTHENTICATED');
+});
+test('inactive sessions expire and cannot be revived after the idle timeout',()=>{
+ const b=backend(),headers=b.sheets.sessions[0],session=b.sheets.sessions[1],created=Date.parse('2026-10-14T06:30:00Z');
+ session[headers.indexOf('created')]=new Date(created).toISOString();
+ session[headers.indexOf('expires')]=new Date(created+15*60*1000).toISOString();
+ vm.runInContext(`Date.now=()=>${created+15*60*1000}`,b.ctx);
+ assert.equal(b.call('sessionActivity').code,'UNAUTHENTICATED');
+ assert.equal(b.call('bootstrap').code,'UNAUTHENTICATED');
+});
 test('disabled account loses its existing session',()=>{const b=backend('e@company.test');b.sheets.employees.find(r=>r[0]==='e')[6]='Inactive';assert.equal(b.call('bootstrap').code,'UNAUTHENTICATED')});
 test('HR cannot promote anyone to Admin or alter an existing Admin',()=>{const b=backend('h@company.test');assert.equal(b.call('employeeAccess',{id:'e',role:'Admin',status:'Active'}).ok,false);assert.equal(b.call('employeeAccess',{id:'a',role:'Employee',status:'Inactive'}).ok,false)});
 test('employee cannot approve their own or another account',()=>{const b=backend('e@company.test');assert.equal(b.call('employeeAccess',{id:'x',role:'Employee',status:'Active'}).ok,false)});
@@ -45,8 +79,7 @@ test('email-first lookup normalizes case and whitespace and rejects invalid addr
 test('registered pending users return to password entry rather than creating another account',()=>{const b=backend('');b.sheets.employees.find(r=>r[0]==='e')[6]='Pending';assert.equal(b.call('checkAccount',{email:'e@company.test'}).data.continue,true);});
 test('account lookup request cap is enforced',()=>{const b=backend('');b.properties.AUTH_RATE_checkAccount=JSON.stringify({start:Date.now(),count:150});assert.equal(b.call('checkAccount',{email:'e@company.test'}).ok,false);});
 
-test('supplied Sheet ID is used when no script property overrides it',()=>{const b=backend();delete b.properties.SPREADSHEET_ID;let opened='';b.ctx.SpreadsheetApp.openById=id=>{opened=id;return {};};vm.runInContext('spreadsheet_()',b.ctx);assert.equal(opened,'1zsY6TWHvstFcN39kAGQziLwJG-jztdGwllS3SU-RxLs');});
-test('explicit Sheet property still overrides the configured default',()=>{const b=backend();let opened='';b.ctx.SpreadsheetApp.openById=id=>{opened=id;return {};};vm.runInContext('spreadsheet_()',b.ctx);assert.equal(opened,'sheet');});
+test('configured spreadsheet ID is required and used without a hard-coded fallback',()=>{const b=backend();let opened='';b.ctx.SpreadsheetApp.openById=id=>{opened=id;return {};};vm.runInContext('spreadsheet_()',b.ctx);assert.equal(opened,'sheet');delete b.properties.SPREADSHEET_ID;opened='';vm.runInContext('requestBook_=null',b.ctx);assert.throws(()=>vm.runInContext('spreadsheet_()',b.ctx),/Set SPREADSHEET_ID/);assert.equal(opened,'');});
 test('setup rejects a missing initial password before adding an Admin record',()=>{const b=backend();b.sheets.credentials=b.sheets.credentials.filter(r=>r[1]!=='a');const before=b.sheets.employees.length;assert.throws(()=>vm.runInContext('setup()',b.ctx),/Password/);assert.equal(b.sheets.employees.length,before);});
 
 test('Sheets Date cell remains a calendar date and can be checked out',()=>{const b=backend('e@company.test');assert.equal(b.call('attendance',{kind:'in'}).ok,true);b.sheets.attendance[1][2]=new Date('2026-10-13T18:30:00.000Z');const state=b.call('bootstrap');assert.equal(state.data.db.attendance[0].date,'2026-10-14');assert.equal(b.call('attendance',{kind:'in'}).ok,false);const result=b.call('attendance',{kind:'out'});assert.equal(result.ok,true);assert.ok(result.data.db.attendance[0].checkOut);assert.equal(b.sheets.attendance.length,2);});

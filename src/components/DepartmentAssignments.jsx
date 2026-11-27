@@ -1,12 +1,13 @@
 import {usePreferences} from './PreferencesProvider.jsx';
-import React,{useState} from 'react';
+import React,{useEffect,useState} from 'react';
 import {departments,matchDepartment,suggestDepartment,departmentAssignments} from '../data/departments.js';
-export default function DepartmentAssignments({db,user,mutate,busy}){
+export default function DepartmentAssignments({db,user,mutate,busy,onDirtyChange}){
  const {t,language}=usePreferences();
  const [changes,setChanges]=useState({}),[message,setMessage]=useState(''),[scope,setScope]=useState('unmatched');
  const rows=departmentAssignments(db,user);
  const selected=row=>changes[row.collection+':'+row.id]?.department??suggestDepartment(row.department,row.designation);
  const pending=rows.filter(row=>selected(row)&&selected(row)!==row.department).map(row=>({collection:row.collection,id:row.id,department:selected(row),previousDepartment:changes[row.collection+':'+row.id]?.previousDepartment??row.department}));
+ useEffect(()=>{onDirtyChange?.('departments',pending.length>0);},[pending.length,onDirtyChange]);
  const unmatched=rows.filter(row=>!departments.includes(row.department));
  const visible=scope==='all'?rows:rows.filter(row=>!departments.includes(row.department)||changes[row.collection+':'+row.id]);
  async function save(event){event.preventDefault();setMessage('');if(!pending.length)return;let saved=0;for(let index=0;index<pending.length;index+=25){const batch=pending.slice(index,index+25);if(!await mutate('assignDepartments',{assignments:batch})){setMessage(saved?t('{count} assignments saved. Review the remaining assignments after automatic sync.',{count:saved}):t('Assignments were not completed. Check the error above before trying again.'));return;}saved+=batch.length;}setChanges({});setMessage(t('{count} department assignments saved.',{count:saved}));}

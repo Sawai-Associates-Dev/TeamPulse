@@ -18,7 +18,7 @@ export function backend(email='admin@company.test'){
  add('leaves',{id:'lv',employeeId:'e',start:'2026-10-20',end:'2026-10-21',status:'Pending'});
  const employee=sheets.employees.slice(1).find(r=>r[2]===email);const token=employee?'test-token-'+crypto.randomBytes(24).toString('hex'):'';
  const digest=v=>crypto.createHash('sha256').update(v).digest('hex');
- if(employee)add('sessions',{id:'session',employeeId:employee[0],tokenHash:digest(token),expires:'2099-01-01T00:00:00.000Z',revoked:''});
+ if(employee)add('sessions',{id:'session',employeeId:employee[0],tokenHash:digest(token),expires:'2099-01-01T00:00:00.000Z',revoked:'',created:new Date().toISOString()});
  const reads={};let opens=0,scriptLocked=false;
  const sheet=k=>sheets[k]?({getDataRange:()=>({getValues:()=>{reads[k]=(reads[k]||0)+1;return sheets[k].map(r=>[...r])}}),appendRow:r=>sheets[k].push(r),deleteRow:row=>sheets[k].splice(row-1,1),getLastRow:()=>sheets[k].length,setFrozenRows(){},getRange:(row,col,n,w)=>({getValues:()=>sheets[k].slice(row-1,row-1+n).map(r=>r.slice(col-1,col-1+w)),setValues:rs=>rs.forEach((r,i)=>sheets[k][row-1+i].splice(col-1,w,...r))})}):null;
  const properties={SPREADSHEET_ID:'sheet',ADMIN_EMAIL:'admin@company.test'};
